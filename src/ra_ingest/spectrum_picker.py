@@ -16,6 +16,8 @@ from .pagination import paginate
 
 LOG = logging.getLogger(__name__)
 
+ALL_SPECTRUMS = "*"
+
 
 class SpectrumPicker:
     """Caches the element's spectrums and picks the best fit for a freq range."""
@@ -57,6 +59,17 @@ class SpectrumPicker:
                     if best is None or width < best[0]:
                         best = (width, spectrum)
         return best[1] if best else None
+
+
+def select_spectrums(spectrums: list[Spectrum], names: list[str]) -> list[Spectrum]:
+    """The spectrums named: all of them for ["*"], else those found by name."""
+    if ALL_SPECTRUMS in names:
+        return list(spectrums)
+    by_name = {s.name: s for s in spectrums}
+    for name in names:
+        if name not in by_name:
+            LOG.error("Spectrum %r not found on the element", name)
+    return [by_name[n] for n in names if n in by_name]
 
 
 def _list_spectrums(client: ZmsZmcClient, element_id: str) -> list[Spectrum]:
