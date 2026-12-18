@@ -8,8 +8,8 @@ from zmsclient.zmc.v1.models import Constraint, Spectrum, SpectrumConstraint
 
 from ra_ingest.sources.gcal import (
     GcalSource,
-    _event_to_claims,
     _event_to_observation,
+    _events_to_claims,
     _parse_freq,
 )
 from ra_ingest.sources.protocol import SourceFetchError
@@ -225,7 +225,7 @@ class TestEventToObservation:
 
 
 # ---------------------------------------------------------------------------
-# _event_to_claims
+# _events_to_claims
 # ---------------------------------------------------------------------------
 
 
@@ -235,7 +235,7 @@ class TestEventToClaims:
         event = _mkevent(
             id="abc", summary="[ASP] Year 2 Session 225", description=_DESC_FREQ
         )
-        claims = _event_to_claims(event, "gcal-", [ISM_915, ISM_2400])
+        claims = _events_to_claims([event], "gcal-", [ISM_915, ISM_2400])
 
         assert [c.ext_id for c in claims] == ["gcal-abc-ISM-915", "gcal-abc-ISM-2400"]
         assert [c.name for c in claims] == [
@@ -252,25 +252,97 @@ class TestEventToClaims:
         assert all(c.description == _DESC_FREQ for c in claims)
 
     def test_event_with_no_text_is_claimed(self):
-        claims = _event_to_claims(_mkevent(id="abc", summary=""), "gcal-", [ISM_915])
+        claims = _events_to_claims([_mkevent(id="abc", summary="")], "gcal-", [ISM_915])
         assert [c.name for c in claims] == ["abc (ISM-915)"]
 
     def test_spaces_in_the_spectrum_name_become_dashes(self):
-        claims = _event_to_claims(_mkevent(id="abc"), "gcal-", [LBAND])
+        claims = _events_to_claims([_mkevent(id="abc")], "gcal-", [LBAND])
         assert claims[0].ext_id == "gcal-abc-ATA-L-band"
 
     def test_claim_spans_all_of_the_spectrums_ranges(self):
         split = _spectrum("spec-x", "split", (100, 200), (300, 400))
-        claims = _event_to_claims(_mkevent(id="abc"), "gcal-", [split])
+        claims = _events_to_claims([_mkevent(id="abc")], "gcal-", [split])
         assert (claims[0].min_freq_hz, claims[0].max_freq_hz) == (100, 400)
 
     def test_all_day_event_is_skipped(self):
-        assert _event_to_claims(_mkallday(), "gcal-", [ISM_915, ISM_2400]) == []
+        assert _events_to_claims([_mkallday()], "gcal-", [ISM_915, ISM_2400]) == []
 
     def test_no_id_or_times_is_skipped(self):
-        assert _event_to_claims(_mkevent(id=None), "gcal-", [ISM_915]) == []
+        assert _events_to_claims([_mkevent(id=None)], "gcal-", [ISM_915]) == []
         no_times = _mkevent(startDateTime=None, endDateTime=None)
-        assert _event_to_claims(no_times, "gcal-", [ISM_915]) == []
+        assert _events_to_claims([no_times], "gcal-", [ISM_915]) == []
+
+
+def _at(hours, **kwargs):
+    """A timed event from NOW + hours[0] to NOW + hours[1]."""
+    return _mkevent(
+        startDateTime=NOW + datetime.timedelta(hours=hours[0]),
+        endDateTime=NOW + datetime.timedelta(hours=hours[1]),
+        **kwargs,
+    )
+
+
+class TestMergeOverlapping:
+    def test_overlapping_events_share_one_claim_per_spectrum(self):
+        # Two claims on a spectrum at the same time and priority: ZMS denies one.
+        events = [
+            _at((3, 8), id="asp", summary="[ASP] Session 122", description="asp"),
+            _at((0, 5), id="yeh", summary="AT2026yeh", description="yeh"),
+        ]
+        claims = _events_to_claims(events, "gcal-", [ISM_915, ISM_2400])
+
+        assert [c.ext_id for c in claims] == ["gcal-yeh-ISM-915", "gcal-yeh-ISM-2400"]
+        assert claims[0].name == "AT2026yeh + [ASP] Session 122 (ISM-915)"
+        assert claims[0].start == NOW
+        assert claims[0].end == NOW + datetime.timedelta(hours=8)
+        assert claims[0].description == "yeh\n\nasp"
+
+    def test_touching_events_are_merged(self):
+        events = [_at((0, 2), id="a"), _at((2, 4), id="b")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert [(c.ext_id, c.end) for c in claims] == [
+            ("gcal-a-ISM-915", NOW + datetime.timedelta(hours=4))
+        ]
+
+    def test_separate_events_keep_their_own_claims(self):
+        events = [_at((0, 2), id="a"), _at((3, 4), id="b")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert [c.ext_id for c in claims] == ["gcal-a-ISM-915", "gcal-b-ISM-915"]
+
+    def test_a_chain_of_overlaps_is_one_claim(self):
+        # a overlaps b, b overlaps c; a and c don't touch.
+        events = [_at((0, 3), id="a"), _at((2, 6), id="b"), _at((5, 9), id="c")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert len(claims) == 1
+        assert claims[0].end == NOW + datetime.timedelta(hours=9)
+
+    def test_an_event_inside_another_keeps_the_longer_end(self):
+        events = [_at((0, 10), id="a"), _at((2, 3), id="b"), _at((11, 12), id="c")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert [(c.ext_id, c.end) for c in claims] == [
+            ("gcal-a-ISM-915", NOW + datetime.timedelta(hours=10)),
+            ("gcal-c-ISM-915", NOW + datetime.timedelta(hours=12)),
+        ]
+
+    def test_same_start_is_ordered_by_id(self):
+        events = [_at((0, 2), id="b"), _at((0, 1), id="a")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert claims[0].ext_id == "gcal-a-ISM-915"
+
+    def test_an_all_day_event_does_not_join_a_run(self):
+        events = [_at((0, 2), id="a"), _mkallday(id="d"), _at((3, 4), id="b")]
+        claims = _events_to_claims(events, "gcal-", [ISM_915])
+        assert [c.ext_id for c in claims] == ["gcal-a-ISM-915", "gcal-b-ISM-915"]
+
+    def test_a_long_name_and_description_fit_zms(self):
+        events = [
+            _at((0, 2), id=f"e{i}", summary="x" * 100, description="y" * 3000)
+            for i in range(4)
+        ]
+        claims = _events_to_claims(events, "gcal-", [ISM_2400])
+        assert len(claims[0].name) == 256
+        assert claims[0].name.endswith("… (ISM-2400)")
+        assert len(claims[0].description) == 4096
 
 
 # ---------------------------------------------------------------------------
@@ -365,8 +437,8 @@ class TestGcalSourceSpectrums:
             picker=_picker(ISM_915, ISM_2400, LBAND),
         )
         events = [
-            _mkevent(id="a", summary="[ASP] Year 2 Session 225"),  # no freq
-            _mkevent(id="b", summary="Kelsey Observing", description=_DESC_FREQ),
+            _at((1, 2), id="a", summary="[ASP] Year 2 Session 225"),  # no freq
+            _at((3, 4), id="b", summary="Kelsey Observing", description=_DESC_FREQ),
             _mkallday(id="c", summary="Luigi Nexus Testing"),
         ]
         obs = self._fetch(src, events)
@@ -399,6 +471,21 @@ class TestGcalSourceSpectrums:
         src = _mksource(spectrum_names=["empty"], picker=_picker(empty))
         with pytest.raises(SourceFetchError):
             self._fetch(src, [_mkevent(id="a")])
+
+    def test_overlapping_events_are_merged(self):
+        src = _mksource(spectrum_names=["ISM-915"], picker=_picker(ISM_915))
+        obs = self._fetch(src, [_at((0, 5), id="a"), _at((3, 8), id="b")])
+        assert [(o.ext_id, o.end) for o in obs] == [
+            ("gcal-a-ISM-915", NOW + datetime.timedelta(hours=8))
+        ]
+
+    def test_a_conversion_error_raises_so_the_claims_are_kept(self):
+        src = _mksource(spectrum_names=["ISM-915"], picker=_picker(ISM_915))
+        with patch(
+            "ra_ingest.sources.gcal._events_to_claims", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(SourceFetchError):
+                self._fetch(src, [_mkevent(id="a")])
 
     def test_names_need_a_picker(self):
         with pytest.raises(ValueError):

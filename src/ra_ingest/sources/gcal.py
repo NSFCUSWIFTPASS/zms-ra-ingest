@@ -20,6 +20,9 @@ must protect a real band, so we do not invent one from defaults.
 
 With spectrum names set (RA_INGEST_GCAL_SPECTRUMS), the text is ignored:
 every event claims each of those spectrums, one claim per spectrum.
+Overlapping events share one claim per spectrum, from the first start to the
+last end: two claims on a spectrum at the same priority and time would have
+ZMS deny the second.
 
 All-day events are skipped either way: they are mostly notes, and their
 dates have no timezone, so they would block the wrong hours.
@@ -48,6 +51,10 @@ _BANDWIDTH_RE = re.compile(r"Bandwidth:\s*(\d+(?:\.\d+)?)\s*MHz", re.IGNORECASE)
 # than a delimiter -- some facilities pack every field onto one run-on line
 # (e.g. "HCRO TransmissionStart Date: ..."), so a greedy match would swallow
 # the whole blob. Capture lazily and stop at the next known label (or end).
+# ZMS's limits on a grant's name and description
+_MAX_NAME = 256
+_MAX_DESCRIPTION = 4096
+
 _ACTIVITY_TITLE_RE = re.compile(
     r"Activity Title:\s*(.+?)\s*"
     r"(?=Start Date:|Start Time:|End Date:|End Time:|Center Frequency:|Bandwidth:|$)",
@@ -145,18 +152,24 @@ class GcalSource:
 
         spectrums = self._claimed_spectrums()
         observations: list[Observation] = []
-        for event in events:
+        if spectrums:
+            # All events at once, to merge the overlapping ones. A failure here
+            # must not read as "no events", which would delete every claim.
             try:
-                if spectrums:
-                    observations += _event_to_claims(
-                        event, self._ext_id_prefix, spectrums
-                    )
-                else:
+                observations = _events_to_claims(events, self._ext_id_prefix, spectrums)
+            except Exception as e:
+                LOG.exception("Failed to convert gcal events")
+                raise SourceFetchError(f"gcal conversion failed: {e}") from e
+        else:
+            for event in events:
+                try:
                     obs = _event_to_observation(event, self._ext_id_prefix)
                     if obs is not None:
                         observations.append(obs)
-            except Exception:
-                LOG.exception("Failed to convert gcal event %s", event.get("id", "?"))
+                except Exception:
+                    LOG.exception(
+                        "Failed to convert gcal event %s", event.get("id", "?")
+                    )
 
         LOG.info("Fetched %d gcal observations", len(observations))
         return observations
@@ -229,41 +242,73 @@ def _span(spectrum: Spectrum) -> tuple[int, int] | None:
     return min(r[0] for r in ranges), max(r[1] for r in ranges)
 
 
-def _event_to_claims(
-    event: dict,
+def _events_to_claims(
+    events: list[dict],
     ext_id_prefix: str,
     spectrums: list[Spectrum],
 ) -> list[Observation]:
-    """One Observation per spectrum for a gcal event, whatever its text says.
-    [] for an all-day event or one with no id or times."""
-    event_id = event.get("id")
-    if not event_id:
-        return []
-    window = _event_window(event)
-    if window is None:
-        LOG.info("Skipping gcal event %s: all-day or no times", event_id)
-        return []
-    start, end = window
-    name = _event_name(event, event_id)
-    description = event.get("description") or event.get("summary") or ""
-    claims = []
-    for spectrum in spectrums:
-        span = _span(spectrum)
-        if span is None:
+    """One Observation per spectrum for each run of overlapping timed events,
+    whatever their text says. All-day events and events with no id or times
+    are skipped.
+
+    A run is events that overlap or touch, joined in start order. Its claim
+    reaches from the first start to the last end and takes its ext_id from the
+    first event, so a lone event keeps gcal-<event id>-<spectrum>.
+    """
+    timed = []
+    for event in events:
+        event_id = event.get("id")
+        window = _event_window(event) if event_id else None
+        if window is None:
+            LOG.info("Skipping gcal event %s: all-day, or no id or times", event_id)
             continue
-        claims.append(
-            Observation(
-                ext_id=f"{ext_id_prefix}{event_id}-{spectrum.name.replace(' ', '-')}",
-                name=f"{name} ({spectrum.name})",
-                start=start,
-                end=end,
-                min_freq_hz=span[0],
-                max_freq_hz=span[1],
-                description=description,
-                spectrum_id=str(spectrum.id),
-            )
+        timed.append((window[0], window[1], event_id, event))
+    timed.sort(key=lambda t: (t[0], t[2]))
+
+    runs: list[list[tuple]] = []
+    run_end = None
+    for t in timed:
+        if runs and t[0] <= run_end:
+            runs[-1].append(t)
+            run_end = max(run_end, t[1])
+        else:
+            runs.append([t])
+            run_end = t[1]
+
+    claims = []
+    for run in runs:
+        first_id = run[0][2]
+        start = run[0][0]
+        end = max(t[1] for t in run)
+        name = " + ".join(_event_name(t[3], t[2]) for t in run)
+        description = "\n\n".join(
+            d for t in run if (d := t[3].get("description") or t[3].get("summary"))
         )
+        if len(run) > 1:
+            LOG.info("Merged overlapping gcal events into one claim: %s", name)
+        for spectrum in spectrums:
+            span = _span(spectrum)
+            if span is None:
+                continue
+            suffix = f" ({spectrum.name})"
+            claims.append(
+                Observation(
+                    ext_id=f"{ext_id_prefix}{first_id}-{spectrum.name.replace(' ', '-')}",
+                    name=_clip(name, _MAX_NAME - len(suffix)) + suffix,
+                    start=start,
+                    end=end,
+                    min_freq_hz=span[0],
+                    max_freq_hz=span[1],
+                    description=_clip(description, _MAX_DESCRIPTION),
+                    spectrum_id=str(spectrum.id),
+                )
+            )
     return claims
+
+
+def _clip(text: str, limit: int) -> str:
+    """text, cut to limit characters with an ellipsis if it is longer."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _event_to_observation(
