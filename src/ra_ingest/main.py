@@ -39,7 +39,12 @@ def _handle_signal(signum, frame):
     _shutdown = True
 
 
-def _build_gcal_source(settings: Settings) -> GcalSource:
+def _names(csv: str) -> list[str]:
+    """The comma-separated names in csv, stripped, blanks dropped."""
+    return [n.strip() for n in csv.split(",") if n.strip()]
+
+
+def _build_gcal_source(settings: Settings, picker: SpectrumPicker) -> GcalSource:
     """Build a GcalSource from settings. Required; Pydantic enforces config presence."""
     filter_exc: list[re.Pattern] = []
     filter_inc: list[re.Pattern] = []
@@ -61,6 +66,8 @@ def _build_gcal_source(settings: Settings) -> GcalSource:
         priority=settings.gcal_priority,
         filter_exc=filter_exc,
         filter_inc=filter_inc,
+        spectrum_names=_names(settings.gcal_spectrums),
+        picker=picker,
     )
 
 
@@ -104,7 +111,7 @@ def _run_ata_guard(
             zmc_client,
             settings.element_id,
             picker,
-            [n.strip() for n in settings.ata_guard_spectrums.split(",") if n.strip()],
+            _names(settings.ata_guard_spectrums),
             allowed=allowed,
             hold=datetime.timedelta(minutes=settings.ata_guard_hold_minutes),
             priority=settings.ata_guard_priority,
@@ -148,9 +155,14 @@ def main():
         send_report(settings, body)
         return
 
+    spectrum_picker = SpectrumPicker(zmc_client, settings.element_id)
+
     # gcal and ODS are peers now: each source mints its own grants through the
     # one reconcile loop. No ordering dependency between them.
-    sources = [_build_gcal_source(settings), *_load_sources(settings)]
+    sources = [
+        _build_gcal_source(settings, spectrum_picker),
+        *_load_sources(settings),
+    ]
 
     LOG.info(
         "Starting zms-ra-ingest: %d source(s), gcal lookahead %dd, polling every %ds",
@@ -158,14 +170,14 @@ def main():
         settings.gcal_lookahead_days,
         settings.poll_interval_seconds,
     )
+    if settings.gcal_spectrums:
+        LOG.info("Every calendar event claims: %s", settings.gcal_spectrums)
 
     ra_client = ZmsRaClient(
         base_url=settings.ra_url,
         token=settings.token,
         verify_ssl=settings.ra_verify_ssl,
     )
-
-    spectrum_picker = SpectrumPicker(zmc_client, settings.element_id)
 
     ata_reader = None
     if settings.ata_db_host:

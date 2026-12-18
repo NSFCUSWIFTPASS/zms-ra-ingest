@@ -320,7 +320,17 @@ def _replace_grant(
 
 
 def _pick_spectrum(picker: SpectrumPicker, obs: Observation) -> Spectrum | None:
-    """The spectrum covering obs's band, or None (logged) if there isn't one."""
+    """The spectrum obs names, else the one covering its band, or None (logged)
+    if there isn't one."""
+    if obs.spectrum_id:
+        spectrum = next(
+            (s for s in picker.spectrums if str(s.id) == obs.spectrum_id), None
+        )
+        if spectrum is None:
+            LOG.error(
+                "Spectrum %s for %s not found; skipping", obs.spectrum_id, obs.ext_id
+            )
+        return spectrum
     spectrum = picker.pick(obs.min_freq_hz, obs.max_freq_hz)
     if spectrum is None:
         LOG.error(

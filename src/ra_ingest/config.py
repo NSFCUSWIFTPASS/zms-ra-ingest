@@ -48,6 +48,14 @@ class Settings(BaseSettings):
             "observation preempts an overlapping calendar block"
         ),
     )
+    gcal_spectrums: str = Field(
+        default="",
+        description=(
+            "Comma-separated spectrum names to claim for every calendar event, "
+            "whatever its text says, or * for every spectrum on the element. "
+            "Blank: claim the band in the event's Center Frequency and Bandwidth"
+        ),
+    )
     gcal_filter_exc: str = Field(
         default="", description="Comma-separated regexps to exclude calendar events"
     )

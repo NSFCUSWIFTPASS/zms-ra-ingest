@@ -1,18 +1,52 @@
 """Tests for the GcalSource summary parsing + event conversion."""
 
 import datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from zmsclient.zmc.v1.models import Constraint, Spectrum, SpectrumConstraint
 
 from ra_ingest.sources.gcal import (
     GcalSource,
+    _event_to_claims,
     _event_to_observation,
     _parse_freq,
 )
+from ra_ingest.sources.protocol import SourceFetchError
 
 UTC = datetime.UTC
 NOW = datetime.datetime(2026, 4, 14, 12, 0, 0, tzinfo=UTC)
+
+
+def _spectrum(spec_id, name, *ranges):
+    s = Spectrum(
+        element_id="elem-1",
+        name=name,
+        url="http://example.com",
+        enabled=True,
+        starts_at=NOW,
+    )
+    s.id = spec_id
+    s.constraints = [
+        SpectrumConstraint(
+            constraint=Constraint(
+                min_freq=lo, max_freq=hi, max_eirp=0.0, exclusive=False
+            )
+        )
+        for lo, hi in ranges
+    ]
+    return s
+
+
+ISM_915 = _spectrum("spec-915", "ISM-915", (902_000_000, 928_000_000))
+ISM_2400 = _spectrum("spec-2400", "ISM-2400", (2_400_000_000, 2_483_500_000))
+LBAND = _spectrum("spec-l", "ATA L-band", (1_000_000_000, 2_000_000_000))
+
+
+def _picker(*spectrums):
+    picker = MagicMock()
+    picker.spectrums = list(spectrums)
+    return picker
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +107,16 @@ def _mkevent(**kwargs):
 
 
 _DESC_FREQ = "Center Frequency: 915 (MHz)\nBandwidth: 26 MHz"
+
+
+def _mkallday(**kwargs):
+    """An all-day event as get_events returns it: naive midnights."""
+    return _mkevent(
+        start={"date": "2026-04-15"},
+        startDateTime=datetime.datetime(2026, 4, 15),
+        endDateTime=datetime.datetime(2026, 4, 16),
+        **kwargs,
+    )
 
 
 class TestEventToObservation:
@@ -158,6 +202,17 @@ class TestEventToObservation:
         event = _mkevent(startDateTime=None, endDateTime=None)
         assert _event_to_observation(event, "gcal-") is None
 
+    def test_all_day_event_is_skipped(self):
+        assert _event_to_observation(_mkallday(description=_DESC_FREQ), "gcal-") is None
+
+    def test_event_with_plain_dates_is_skipped(self):
+        event = _mkevent(
+            description=_DESC_FREQ,
+            startDateTime=datetime.date(2026, 4, 15),
+            endDateTime=datetime.date(2026, 4, 16),
+        )
+        assert _event_to_observation(event, "gcal-") is None
+
     def test_ext_id_uses_prefix(self):
         event = _mkevent(id="abc", description=_DESC_FREQ)
         obs = _event_to_observation(event, "gcal-")
@@ -167,6 +222,55 @@ class TestEventToObservation:
         obs2 = _event_to_observation(event, "myprefix-")
         assert obs2 is not None
         assert obs2.ext_id == "myprefix-abc"
+
+
+# ---------------------------------------------------------------------------
+# _event_to_claims
+# ---------------------------------------------------------------------------
+
+
+class TestEventToClaims:
+    def test_one_claim_per_spectrum_whatever_the_text_says(self):
+        # The text names 915 MHz; the claims cover both spectrums anyway.
+        event = _mkevent(
+            id="abc", summary="[ASP] Year 2 Session 225", description=_DESC_FREQ
+        )
+        claims = _event_to_claims(event, "gcal-", [ISM_915, ISM_2400])
+
+        assert [c.ext_id for c in claims] == ["gcal-abc-ISM-915", "gcal-abc-ISM-2400"]
+        assert [c.name for c in claims] == [
+            "[ASP] Year 2 Session 225 (ISM-915)",
+            "[ASP] Year 2 Session 225 (ISM-2400)",
+        ]
+        assert [c.spectrum_id for c in claims] == ["spec-915", "spec-2400"]
+        assert [(c.min_freq_hz, c.max_freq_hz) for c in claims] == [
+            (902_000_000, 928_000_000),
+            (2_400_000_000, 2_483_500_000),
+        ]
+        assert all(c.start == event["startDateTime"] for c in claims)
+        assert all(c.end == event["endDateTime"] for c in claims)
+        assert all(c.description == _DESC_FREQ for c in claims)
+
+    def test_event_with_no_text_is_claimed(self):
+        claims = _event_to_claims(_mkevent(id="abc", summary=""), "gcal-", [ISM_915])
+        assert [c.name for c in claims] == ["abc (ISM-915)"]
+
+    def test_spaces_in_the_spectrum_name_become_dashes(self):
+        claims = _event_to_claims(_mkevent(id="abc"), "gcal-", [LBAND])
+        assert claims[0].ext_id == "gcal-abc-ATA-L-band"
+
+    def test_claim_spans_all_of_the_spectrums_ranges(self):
+        split = _spectrum("spec-x", "split", (100, 200), (300, 400))
+        claims = _event_to_claims(_mkevent(id="abc"), "gcal-", [split])
+        assert (claims[0].min_freq_hz, claims[0].max_freq_hz) == (100, 400)
+
+    def test_all_day_event_is_skipped(self):
+        assert _event_to_claims(_mkallday(), "gcal-", [ISM_915, ISM_2400]) == []
+
+    def test_no_id_or_times_is_skipped(self):
+        assert _event_to_claims(_mkevent(id=None), "gcal-", [ISM_915]) == []
+        no_times = _mkevent(startDateTime=None, endDateTime=None)
+        assert _event_to_claims(no_times, "gcal-", [ISM_915]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -242,3 +346,60 @@ class TestGcalSource:
         with patch("ra_ingest.sources.gcal.get_events", side_effect=SystemExit("403")):
             with pytest.raises(SourceFetchError):
                 src.fetch_observations()
+
+    def test_fetch_skips_all_day_events(self):
+        src = _mksource()
+        fake_events = [_mkallday(id="a", description=_DESC_FREQ)]
+        with patch("ra_ingest.sources.gcal.get_events", return_value=fake_events):
+            assert src.fetch_observations() == []
+
+
+class TestGcalSourceSpectrums:
+    def _fetch(self, src, events):
+        with patch("ra_ingest.sources.gcal.get_events", return_value=events):
+            return src.fetch_observations()
+
+    def test_every_timed_event_claims_each_spectrum(self):
+        src = _mksource(
+            spectrum_names=["ISM-915", "ISM-2400"],
+            picker=_picker(ISM_915, ISM_2400, LBAND),
+        )
+        events = [
+            _mkevent(id="a", summary="[ASP] Year 2 Session 225"),  # no freq
+            _mkevent(id="b", summary="Kelsey Observing", description=_DESC_FREQ),
+            _mkallday(id="c", summary="Luigi Nexus Testing"),
+        ]
+        obs = self._fetch(src, events)
+        assert [o.ext_id for o in obs] == [
+            "gcal-a-ISM-915",
+            "gcal-a-ISM-2400",
+            "gcal-b-ISM-915",
+            "gcal-b-ISM-2400",
+        ]
+
+    def test_star_claims_every_spectrum(self):
+        src = _mksource(spectrum_names=["*"], picker=_picker(ISM_915, LBAND))
+        obs = self._fetch(src, [_mkevent(id="a")])
+        assert [o.spectrum_id for o in obs] == ["spec-915", "spec-l"]
+
+    def test_a_missing_spectrum_is_left_out(self):
+        src = _mksource(spectrum_names=["ISM-915", "ISM-2400"], picker=_picker(ISM_915))
+        obs = self._fetch(src, [_mkevent(id="a")])
+        assert [o.ext_id for o in obs] == ["gcal-a-ISM-915"]
+
+    def test_none_found_raises_so_the_claims_are_kept(self):
+        # e.g. the spectrum list failed to load: an empty fetch would delete
+        # every calendar claim, so the cycle is skipped instead.
+        src = _mksource(spectrum_names=["ISM-915"], picker=_picker())
+        with pytest.raises(SourceFetchError):
+            self._fetch(src, [_mkevent(id="a")])
+
+    def test_a_spectrum_with_no_range_is_not_claimed(self):
+        empty = _spectrum("spec-e", "empty")
+        src = _mksource(spectrum_names=["empty"], picker=_picker(empty))
+        with pytest.raises(SourceFetchError):
+            self._fetch(src, [_mkevent(id="a")])
+
+    def test_names_need_a_picker(self):
+        with pytest.raises(ValueError):
+            _mksource(spectrum_names=["ISM-915"])

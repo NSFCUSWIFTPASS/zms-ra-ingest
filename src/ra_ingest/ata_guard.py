@@ -33,12 +33,11 @@ from .claims import (
     list_claims,
     replace_grant,
 )
-from .spectrum_picker import SpectrumPicker
+from .spectrum_picker import SpectrumPicker, select_spectrums
 
 LOG = logging.getLogger(__name__)
 
 EXT_ID_PREFIX = "ata-busy-"
-ALL_SPECTRUMS = "*"
 
 # Busy claims older than this are history; must exceed the longest busy period.
 LOOKBACK = datetime.timedelta(days=7)
@@ -70,7 +69,7 @@ def guard(
     now = now or datetime.datetime.now(datetime.UTC)
 
     picker.refresh()
-    guarded = _select_spectrums(picker.spectrums, spectrum_names)
+    guarded = select_spectrums(picker.spectrums, spectrum_names)
     guarded_ids = {str(s.id) for s in guarded}
 
     claims = list_claims(zmc_client, element_id, EXT_ID_PREFIX, since=now - LOOKBACK)
@@ -112,17 +111,6 @@ def guard(
             stats.errors += 1
 
     return stats
-
-
-def _select_spectrums(spectrums: list[Spectrum], names: list[str]) -> list[Spectrum]:
-    """The spectrums to guard: all of them for ["*"], else those named."""
-    if ALL_SPECTRUMS in names:
-        return list(spectrums)
-    by_name = {s.name: s for s in spectrums}
-    for name in names:
-        if name not in by_name:
-            LOG.error("Guarded spectrum %r not found on the element", name)
-    return [by_name[n] for n in names if n in by_name]
 
 
 def _ends_within(
