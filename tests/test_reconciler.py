@@ -8,6 +8,7 @@ grant end, not start.
 Clients are mocked to avoid needing running instances.
 """
 
+import dataclasses
 import datetime
 from unittest.mock import MagicMock
 
@@ -704,6 +705,36 @@ class TestErrors:
         picker.pick.return_value = None
 
         stats = _run(zmc, ra, _make_source([obs]), picker=picker)
+
+        assert stats.created == 0
+        assert stats.errors == 1
+        zmc.create_claim.assert_not_called()
+
+    def test_named_spectrum_is_used_instead_of_picking(self):
+        obs = dataclasses.replace(_make_obs(f"{GCAL_PREFIX}1"), spectrum_id="spec-2")
+        zmc = _make_zmc_client(existing_claims=[])
+        ra = _make_ra_client()
+        picker = _make_picker()
+        named = MagicMock(spec=Spectrum)
+        named.id = "spec-2"
+        named.name = "named-spec"
+        picker.spectrums = [picker.pick.return_value, named]
+
+        stats = _run(zmc, ra, _make_source([obs], ods=False), picker=picker)
+
+        assert stats.created == 1
+        picker.pick.assert_not_called()
+        claim = zmc.create_claim.call_args.kwargs["body"]
+        assert claim.grant.spectrum_id == "spec-2"
+
+    def test_named_spectrum_missing(self):
+        obs = dataclasses.replace(_make_obs(f"{GCAL_PREFIX}1"), spectrum_id="gone")
+        zmc = _make_zmc_client(existing_claims=[])
+        ra = _make_ra_client()
+        picker = _make_picker()
+        picker.spectrums = [picker.pick.return_value]
+
+        stats = _run(zmc, ra, _make_source([obs], ods=False), picker=picker)
 
         assert stats.created == 0
         assert stats.errors == 1
