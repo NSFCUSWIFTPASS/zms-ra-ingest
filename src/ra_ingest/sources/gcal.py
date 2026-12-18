@@ -17,6 +17,12 @@ frequency info in a labeled multi-line format:
 When present, we extract Center Frequency + Bandwidth and derive a
 min/max range. Events with no parseable frequency are skipped -- a grant
 must protect a real band, so we do not invent one from defaults.
+
+With spectrum names set (RA_INGEST_GCAL_SPECTRUMS), the text is ignored:
+every event claims each of those spectrums, one claim per spectrum.
+
+All-day events are skipped either way: they are mostly notes, and their
+dates have no timezone, so they would block the wrong hours.
 """
 
 from __future__ import annotations
@@ -27,7 +33,9 @@ import re
 from re import Pattern
 
 from zmsclient.tools.grant.gcal import get_events
+from zmsclient.zmc.v1.models import Spectrum
 
+from ..spectrum_picker import SpectrumPicker, select_spectrums
 from .protocol import Observation, SourceFetchError
 
 LOG = logging.getLogger(__name__)
@@ -61,6 +69,8 @@ class GcalSource:
         priority: int = 900,
         filter_exc: list[Pattern] | None = None,
         filter_inc: list[Pattern] | None = None,
+        spectrum_names: list[str] | None = None,
+        picker: SpectrumPicker | None = None,
     ) -> None:
         self._source_type = source_type
         self._source_name = source_name
@@ -71,6 +81,12 @@ class GcalSource:
         self._priority = priority
         self._filter_exc = filter_exc or []
         self._filter_inc = filter_inc or []
+        # Spectrums every event claims, found by name in the picker the
+        # reconciler refreshes each cycle. None: the band in each event's text.
+        self._spectrum_names = spectrum_names or []
+        self._picker = picker
+        if self._spectrum_names and picker is None:
+            raise ValueError("spectrum_names needs a picker")
 
     @property
     def source_type(self) -> str:
@@ -127,47 +143,148 @@ class GcalSource:
             LOG.exception("Failed to fetch gcal events")
             raise SourceFetchError(f"gcal fetch failed: {e}") from e
 
+        spectrums = self._claimed_spectrums()
         observations: list[Observation] = []
         for event in events:
             try:
-                obs = _event_to_observation(event, self._ext_id_prefix)
-                if obs is not None:
-                    observations.append(obs)
+                if spectrums:
+                    observations += _event_to_claims(
+                        event, self._ext_id_prefix, spectrums
+                    )
+                else:
+                    obs = _event_to_observation(event, self._ext_id_prefix)
+                    if obs is not None:
+                        observations.append(obs)
             except Exception:
                 LOG.exception("Failed to convert gcal event %s", event.get("id", "?"))
 
         LOG.info("Fetched %d gcal observations", len(observations))
         return observations
 
+    def _claimed_spectrums(self) -> list[Spectrum]:
+        """The spectrums every event claims, or [] to use each event's band.
+
+        Raises SourceFetchError when none of the named spectrums is on the
+        element (e.g. the spectrum list failed to load), so the reconciler
+        keeps the current claims instead of deleting them all.
+        """
+        if not self._spectrum_names:
+            return []
+        spectrums = []
+        for spectrum in select_spectrums(self._picker.spectrums, self._spectrum_names):
+            if _span(spectrum) is None:
+                LOG.error(
+                    "Spectrum %s has no frequency range; not claiming it", spectrum.name
+                )
+            else:
+                spectrums.append(spectrum)
+        if not spectrums:
+            raise SourceFetchError(
+                f"none of the calendar's spectrums {self._spectrum_names} "
+                "are on the element"
+            )
+        return spectrums
+
+
+def _event_window(event: dict) -> tuple[datetime.datetime, datetime.datetime] | None:
+    """The event's start and end, or None for an all-day event or one with no
+    times.
+
+    get_events gives timed events timezone-aware datetimes, and turns an
+    all-day event's dates into naive midnights, so a time with no timezone
+    (or a plain date) means all-day.
+    """
+    start = event.get("startDateTime")
+    end = event.get("endDateTime")
+    for t in (start, end):
+        if not isinstance(t, datetime.datetime) or t.tzinfo is None:
+            return None
+    return start, end
+
+
+def _event_name(event: dict, event_id: str) -> str:
+    """The "Activity Title:" value if there is one, else the summary's first
+    line, else the event id."""
+    summary = event.get("summary") or ""
+    m = _ACTIVITY_TITLE_RE.search(summary)
+    if m:
+        return m.group(1).strip()
+    return summary.split("\n", 1)[0].strip() if summary else event_id
+
+
+def _span(spectrum: Spectrum) -> tuple[int, int] | None:
+    """The spectrum's lowest to highest frequency over its constraints, or
+    None if it has none."""
+    ranges = [
+        (c.min_freq, c.max_freq)
+        for sc in (
+            spectrum.constraints if isinstance(spectrum.constraints, list) else []
+        )
+        if (c := getattr(sc, "constraint", None)) is not None
+        and c.min_freq is not None
+        and c.max_freq is not None
+    ]
+    if not ranges:
+        return None
+    return min(r[0] for r in ranges), max(r[1] for r in ranges)
+
+
+def _event_to_claims(
+    event: dict,
+    ext_id_prefix: str,
+    spectrums: list[Spectrum],
+) -> list[Observation]:
+    """One Observation per spectrum for a gcal event, whatever its text says.
+    [] for an all-day event or one with no id or times."""
+    event_id = event.get("id")
+    if not event_id:
+        return []
+    window = _event_window(event)
+    if window is None:
+        LOG.info("Skipping gcal event %s: all-day or no times", event_id)
+        return []
+    start, end = window
+    name = _event_name(event, event_id)
+    description = event.get("description") or event.get("summary") or ""
+    claims = []
+    for spectrum in spectrums:
+        span = _span(spectrum)
+        if span is None:
+            continue
+        claims.append(
+            Observation(
+                ext_id=f"{ext_id_prefix}{event_id}-{spectrum.name.replace(' ', '-')}",
+                name=f"{name} ({spectrum.name})",
+                start=start,
+                end=end,
+                min_freq_hz=span[0],
+                max_freq_hz=span[1],
+                description=description,
+                spectrum_id=str(spectrum.id),
+            )
+        )
+    return claims
+
 
 def _event_to_observation(
     event: dict,
     ext_id_prefix: str,
 ) -> Observation | None:
-    """Convert a gcal event dict into an Observation, or None to skip it."""
+    """Convert a gcal event dict into an Observation on the band its text
+    names, or None to skip it."""
     event_id = event.get("id")
     if not event_id:
         return None
 
-    start = event.get("startDateTime")
-    end = event.get("endDateTime")
-    if start is None or end is None:
+    window = _event_window(event)
+    if window is None:
+        LOG.info("Skipping gcal event %s: all-day or no times", event_id)
         return None
-
-    # Handle date-only events (no time component)
-    if not isinstance(start, datetime.datetime):
-        start = datetime.datetime.combine(start, datetime.time.min, tzinfo=datetime.UTC)
-    if not isinstance(end, datetime.datetime):
-        end = datetime.datetime.combine(end, datetime.time.min, tzinfo=datetime.UTC)
+    start, end = window
 
     summary = event.get("summary") or ""
     description = event.get("description") or ""
-
-    # Prefer "Activity Title:" line for name; fall back to first summary line.
-    name = summary.split("\n", 1)[0].strip() if summary else event_id
-    m = _ACTIVITY_TITLE_RE.search(summary)
-    if m:
-        name = m.group(1).strip()
+    name = _event_name(event, event_id)
 
     # Frequency: title (summary) first, then the description. No default -- an
     # event with no parseable band cannot mint a meaningful grant, so skip it.

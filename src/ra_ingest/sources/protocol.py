@@ -55,6 +55,8 @@ class Observation:
 
     description: str = ""
     target: ObsTarget | None = None
+    # The spectrum to claim, by id; None picks one that covers the band
+    spectrum_id: str | None = None
 
 
 class RASource(Protocol):
